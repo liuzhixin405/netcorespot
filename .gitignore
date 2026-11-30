@@ -2,6 +2,10 @@
 bin/
 obj/
 out/
+# 个人本地文件（OTel 自动插桩包、运行日志等）
+.local/
+# 本地 AI 代理配置
+.cove/
 *.user
 *.suo
 *.cache

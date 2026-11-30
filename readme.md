@@ -1,6 +1,6 @@
 # CryptoSpot —— 数字资产现货交易平台（AI 增强版）
 
-> .NET 9 + React 现货交易演示系统。内置 **AI 行情分析 / AI 实时对话 / AI 交易助手（自然语言下单）**，以及内存撮合、OKX 实时行情、做市商自动交易、风控监控、回测与信号系统。本仓库代码已完整实现 AI 功能（见 [`docs/AI_INTEGRATION_DESIGN.md`](docs/AI_INTEGRATION_DESIGN.md)）。
+> .NET 9 + React 现货交易演示系统。内置 **AI 行情分析 / AI 实时对话 / AI 交易助手（自然语言下单）**，以及内存撮合、OKX 实时行情、做市商自动交易、风控监控、回测与信号系统。本仓库代码已完整实现 AI 功能（见 [`docs/AI_INTEGRATION_DESIGN.md`](docs/AI_INTEGRATION_DESIGN.md)），并提供指标 / 链路 / 日志全链路可观测性与 Grafana 看板、告警（见 [`docs/OBSERVABILITY_DESIGN.md`](docs/OBSERVABILITY_DESIGN.md)）。
 
 ## 项目简介
 
@@ -62,6 +62,16 @@ CryptoSpot 是一个模拟数字资产现货交易平台：
 - **AI 助手面板**（`src/components/ai/AiAssistantPanel.tsx`）：行情分析、自然语言下单、AI 对话、审批操作、审计查看。
 - 实时推送接入（SignalR），`lightweight-charts` 渲染图表。
 
+### 7. 可观测性（监控）
+
+- **外部注入，代码零 OpenTelemetry 依赖**：用官方 OpenTelemetry .NET 自动插桩（`scripts/observability/run-api-otel.sh`）启动 API，指标 / 链路 / 日志经 OTLP 发到 `grafana/otel-lgtm`（Prometheus / Tempo / Loki）。
+- **框架层**：HTTP、Kestrel、SignalR、认证授权、限流、EF Core、MySQL 连接池、HttpClient（OKX / AI）、DNS、GC、线程池、进程。
+- **业务层**（`Infrastructure/Observability/CryptoSpotMetrics.cs`，仅用 BCL `System.Diagnostics.Metrics` / `ActivitySource`）：下单 / 拒单 / 撤单、撮合耗时与结果、成交笔数 / 量 / 额、撮合与推送队列积压、订单簿买一卖一与深度、AI 调用 / 熔断 / token、风控扫描与事件、健康状态。
+- **链路**：用户下单 `POST api/trading/orders → matchengine.process → SQL` 在同一条 trace；日志带 trace_id。
+- **看板与告警**：`node scripts/observability/grafana-provision.mjs` 一键写入「CryptoSpot 全链路监控」看板（102 个面板）与 13 条告警规则。
+
+截图：[看板全图](docs/images/observability-grafana-dashboard.jpg)、[同时段的前端交易 / 行情页面（LINKUSDT）](docs/images/observability-frontend-trading.png)。
+
 ## 技术栈
 
 | 层 | 技术 |
@@ -70,6 +80,7 @@ CryptoSpot 是一个模拟数字资产现货交易平台：
 | 实时 | SignalR + MessagePack（`/tradingHub`） |
 | AI | OpenAI 兼容 `chat/completions`（默认本机 llama.cpp，也支持 Ollama / DeepSeek / 其它 /v1 端点），函数调用（tools） |
 | 中间件 | Swagger、响应压缩、输出缓存、限流（RateLimiter）、健康检查、全局异常处理 |
+| 可观测性 | OpenTelemetry .NET 自动插桩（外部注入）+ BCL Metrics / ActivitySource 业务埋点，Grafana / Prometheus / Tempo / Loki（`grafana/otel-lgtm`） |
 | 前端 | React 18 + TypeScript（CRA），styled-components，lightweight-charts，axios，@microsoft/signalr |
 | 数据库 | MySQL 8（默认库 `CryptoSpotDb`，开发库 `CryptoSpotDb_Dev`） |
 
@@ -83,8 +94,9 @@ CryptoSpot 是一个模拟数字资产现货交易平台：
 │  ├─ CryptoSpot.Persistence/       数据库上下文与仓储实现
 │  └─ CryptoSpot.API/               控制器、中间件、Program.cs（启动入口）
 ├─ frontend/                        React SPA（AI 助手面板在 components/ai）
-├─ docs/                            设计文档（AI、架构、API 映射、数据库修复、撮合重构、优化计划）
+├─ docs/                            设计文档（AI、可观测性、架构、API 映射、数据库修复、撮合重构、优化计划）
 ├─ scripts/                         数据库修复/初始化脚本（fix-user-table.sql、init-database.sql）
+│  └─ observability/                监控：注入启动、Grafana 看板/告警写入、造流量脚本
 └─ CryptoSpot.sln / README.md
 ```
 
@@ -95,6 +107,7 @@ CryptoSpot 是一个模拟数字资产现货交易平台：
 - `Infrastructure/Ai/`：AI 模型客户端、分析器、交易规划、审批、审计、会话、工具执行、扩展能力。
 - `Infrastructure/Background/`：行情推送、价格批量更新、做市自动交易、风控扫描、撮合初始化等后台服务。
 - `Infrastructure/Hubs/TradingHub.cs`：SignalR 订阅/推送。
+- `Infrastructure/Observability/`：业务指标与链路埋点（`CryptoSpotMetrics`）、健康状态指标发布（`HealthMetricsPublisher`）。
 ## 快速开始
 
 ### 环境要求
@@ -167,7 +180,7 @@ dotnet run --project src/CryptoSpot.API
 ```bash
 cd frontend
 npm install
-npm start          # http://localhost:3000
+npm start          # http://localhost:3000；若 3000 被 Grafana 占用：PORT=3001 npm start（3001 已在后端 CORS 白名单）
 ```
 
 本地三件套启动顺序：
@@ -188,6 +201,28 @@ npm start          # http://localhost:3000
 - **AI 对话**：任意提问，逐字 SSE 流式返回。
 - **自然语言下单**：输入“用 100 USDT 市价买入 BTC”（小额无需审批，直接执行；超过阈值会生成审批单，需手动批准后才会真正下单）。
 - **审批/审计**：查看待审批项与审计记录。
+
+### 5. 启动监控（可选）
+
+前置：docker 中运行 `grafana/otel-lgtm`（Grafana 3000、OTLP 4317/4318、Prometheus 9090），例如
+`docker run -d --name lgtm -p 3000:3000 -p 4317:4317 -p 4318:4318 -p 9090:9090 grafana/otel-lgtm`。
+
+```bash
+# 1) 以外部注入方式启动 API（首次自动下载并校验 OTel 自动插桩包到 .local/，不提交）
+scripts/observability/run-api-otel.sh
+#    本机数据库密码与 appsettings 不同时，用环境变量覆盖：
+#    ConnectionStrings__DefaultConnection="Server=localhost;Database=CryptoSpotDb;Uid=root;Pwd=<密码>;..." scripts/observability/run-api-otel.sh
+
+# 2) 写入 Grafana 看板与告警（幂等，可重复执行）
+node scripts/observability/grafana-provision.mjs
+
+# 3) 造一些业务流量（约 40 次/分钟；认证接口 auth 策略限流 5 次/分钟，脚本只登录一次）
+scripts/observability/generate-traffic.sh 100
+```
+
+- 看板：<http://localhost:3000/d/cryptospot-overview>（admin / admin），告警：<http://localhost:3000/alerting/list>。
+- 不用脚本、直接 `dotnet run` 时不注入任何遥测，业务埋点几乎零开销。
+- 指标清单、链路、日志、告警阈值与已知问题见 [`docs/OBSERVABILITY_DESIGN.md`](docs/OBSERVABILITY_DESIGN.md)。
 
 ## AI 功能详解
 
@@ -335,6 +370,7 @@ Hub 路径：`/tradingHub`（MessagePack 协议，需携带 JWT）。
 ## 相关文档
 
 - [AI_INTEGRATION_DESIGN.md](docs/AI_INTEGRATION_DESIGN.md) —— AI 集成设计（已实现）
+- [OBSERVABILITY_DESIGN.md](docs/OBSERVABILITY_DESIGN.md) —— 可观测性（监控）设计：指标 / 链路 / 日志、Grafana 看板、告警（已实现）
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 整体架构
 - [FRONTEND_BACKEND_API_MAPPING.md](docs/FRONTEND_BACKEND_API_MAPPING.md) —— 前后端接口映射
 - [fix-password-hash-error.md](docs/fix-password-hash-error.md) —— Users 表缺 Email/PasswordHash 的修复步骤
@@ -347,7 +383,8 @@ Hub 路径：`/tradingHub`（MessagePack 协议，需携带 JWT）。
 2. **AI 无响应/报错**：确认 `D:\llama-b9542-bin-win-cuda-12.4-x64\start-server.bat` 已启动并监听 `127.0.0.1:9931`；检查 `Ai:BaseUrl`/`Ai:Model`；连续失败会触发熔断，等待 60 秒冷却自动恢复。
 3. **没有实时行情**：检查网络能否访问 OKX WebSocket；行情兜底走 Binance REST，可配置代理 `Binance:ProxyUrl`。
 4. **前端 502 / 连接失败**：核对前端 `proxy` 与 API 实际监听地址（5000 http vs 5001 https）。
-5. **端口冲突**：用 `dotnet run --project src/CryptoSpot.API --urls http://localhost:5000` 指定端口。
+5. **端口冲突**：用 `dotnet run --project src/CryptoSpot.API --urls http://localhost:5000` 指定端口；Grafana 默认占用 3000，前端改用 `PORT=3001 npm start`。
+6. **Grafana 看板无数据**：确认 API 是用 `scripts/observability/run-api-otel.sh` 启动的（直接 `dotnet run` 不导出遥测）、`otel-lgtm` 的 4318 端口可达；自动插桩自身日志在 `.local/otel-logs/`。失败类面板（结算失败、重连等）在事件首次发生前显示 0，属正常。
 
 ## 免责声明
 

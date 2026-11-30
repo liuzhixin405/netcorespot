@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import styled from 'styled-components';
 import { Layers, Wifi, WifiOff } from 'lucide-react';
 import { useSignalRPriceData } from '../../hooks/useSignalRPriceData';
 import { useSignalROrderBook, OrderBookLevel } from '../../hooks/useSignalROrderBook';
 import { useSignalRTicker } from '../../hooks/useSignalRTicker';
+import { tradingApi } from '../../api/trading';
 
 const Container = styled.div`
   height: 100%;
@@ -154,17 +155,28 @@ interface OrderBookProps {
   symbol: string;
 }
 
-const formatPrice = (value: number) => value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// 优先用交易对自身的 PricePrecision（后端 LocalMarketCatalog 维护：BTC/ETH 2 位、SOL/DOT/LINK 3 位、XRP/ADA 4 位、DOGE 5 位），
+// 接口不可用时按交易对兜底，避免低价币相邻档位显示成同一个价格
+const inferPriceDecimals = (symbol: string): number => {
+  const base = symbol.replace(/USDT$/i, '');
+  if (base === 'DOGE') return 5;
+  if (base === 'XRP' || base === 'ADA') return 4;
+  if (base === 'SOL' || base === 'DOT' || base === 'LINK') return 3;
+  return 2;
+};
+const formatPrice = (value: number, decimals: number) =>
+  value.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 const formatQty = (value: number) => value >= 1 ? value.toFixed(4) : value.toFixed(8);
 
 interface BookRowsProps {
   orders: OrderBookLevel[];
   side: 'buy' | 'sell';
   maxTotal: number;
+  priceDecimals: number;
   rows?: number;
 }
 
-const BookRows = React.memo(({ orders, side, maxTotal, rows = 10 }: BookRowsProps) => {
+const BookRows = React.memo(({ orders, side, maxTotal, priceDecimals, rows = 10 }: BookRowsProps) => {
   // 固定渲染 10 行，用行号作为 key：价格/数量变化时只更新单元格，
   // 不让 React 因价格 key 变化而整行卸载重建，避免盘口看起来整体刷新。
   const levels = Array.from({ length: rows }, (_, index) => orders[index] ?? null);
@@ -177,7 +189,7 @@ const BookRows = React.memo(({ orders, side, maxTotal, rows = 10 }: BookRowsProp
           {order ? (
             <>
               <DepthBar side={side} percentage={Math.min(100, order.total / maxTotal * 100)} />
-              <PriceCell side={side}>{formatPrice(order.price)}</PriceCell>
+              <PriceCell side={side}>{formatPrice(order.price, priceDecimals)}</PriceCell>
               <AmountCell>{formatQty(order.amount)}</AmountCell>
               <TotalCell>{formatQty(order.total)}</TotalCell>
             </>
@@ -198,9 +210,10 @@ interface CurrentPricePanelProps {
   symbol: string;
   buyOrders: OrderBookLevel[];
   sellOrders: OrderBookLevel[];
+  priceDecimals: number;
 }
 
-const CurrentPricePanel = React.memo(({ symbol, buyOrders, sellOrders }: CurrentPricePanelProps) => {
+const CurrentPricePanel = React.memo(({ symbol, buyOrders, sellOrders, priceDecimals }: CurrentPricePanelProps) => {
   const symbols = useMemo(() => [symbol], [symbol]);
   const { priceData } = useSignalRPriceData(symbols);
   const { tickerData } = useSignalRTicker(symbol);
@@ -219,15 +232,31 @@ const CurrentPricePanel = React.memo(({ symbol, buyOrders, sellOrders }: Current
 
   return (
     <CurrentPrice positive={positive}>
-      <PriceValue positive={positive}>{currentPrice > 0 ? formatPrice(currentPrice) : '--'}</PriceValue>
-      <SpreadValue>Spread {spread > 0 ? formatPrice(spread) : '--'}</SpreadValue>
+      <PriceValue positive={positive}>{currentPrice > 0 ? formatPrice(currentPrice, priceDecimals) : '--'}</PriceValue>
+      <SpreadValue>Spread {spread > 0 ? formatPrice(spread, priceDecimals) : '--'}</SpreadValue>
     </CurrentPrice>
   );
 });
 
 const OrderBook: React.FC<OrderBookProps> = React.memo(({ symbol }) => {
   const [paused, setPaused] = useState(false);
+  const [priceDecimals, setPriceDecimals] = useState<number>(() => inferPriceDecimals(symbol));
   const { orderBookData, loading, error, isConnected } = useSignalROrderBook(symbol, 10, paused);
+
+  // 用后端交易对的 PricePrecision 决定盘口价格小数位；接口不可用时回退到按交易对推断
+  useEffect(() => {
+    let cancelled = false;
+    tradingApi.getTradingPairs()
+      .then(pairs => {
+        if (cancelled) return;
+        const pair = pairs.find(item => item.symbol === symbol);
+        setPriceDecimals(pair?.pricePrecision ?? inferPriceDecimals(symbol));
+      })
+      .catch(() => {
+        if (!cancelled) setPriceDecimals(inferPriceDecimals(symbol));
+      });
+    return () => { cancelled = true; };
+  }, [symbol]);
 
   const { buyOrders, sellOrders } = useMemo(() => {
     if (!orderBookData) return { buyOrders: [], sellOrders: [] };
@@ -270,11 +299,11 @@ const OrderBook: React.FC<OrderBookProps> = React.memo(({ symbol }) => {
         {hasData ? (
           <>
             <BookSide>
-              <BookRows orders={sellOrders} side="sell" maxTotal={maxTotal} />
+              <BookRows orders={sellOrders} side="sell" maxTotal={maxTotal} priceDecimals={priceDecimals} />
             </BookSide>
-            <CurrentPricePanel symbol={symbol} buyOrders={buyOrders} sellOrders={sellOrders} />
+            <CurrentPricePanel symbol={symbol} buyOrders={buyOrders} sellOrders={sellOrders} priceDecimals={priceDecimals} />
             <BookSide>
-              <BookRows orders={buyOrders} side="buy" maxTotal={maxTotal} />
+              <BookRows orders={buyOrders} side="buy" maxTotal={maxTotal} priceDecimals={priceDecimals} />
             </BookSide>
           </>
         ) : (

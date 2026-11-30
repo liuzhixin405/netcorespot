@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CryptoSpot.Application.Abstractions.Services.Ai;
+using CryptoSpot.Infrastructure.Observability;
 using Microsoft.Extensions.Options;
 using System.Collections.Concurrent;
 
@@ -13,16 +15,19 @@ public sealed class OpenAiCompatAiModel : IAiModel
 {
     private readonly HttpClient _httpClient;
     private readonly IOptionsMonitor<AiOptions> _options;
-    private readonly ConcurrentDictionary<string, CircuitState> _circuits = new();
+    private readonly CryptoSpotMetrics _metrics;
+    // 进程级共享：本类型通过 typed HttpClient 按请求创建实例，实例字段会让熔断状态每次请求都被重置
+    private static readonly ConcurrentDictionary<string, CircuitState> _circuits = new();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    public OpenAiCompatAiModel(HttpClient httpClient, IOptionsMonitor<AiOptions> options)
+    public OpenAiCompatAiModel(HttpClient httpClient, IOptionsMonitor<AiOptions> options, CryptoSpotMetrics metrics)
     {
         _httpClient = httpClient;
         _options = options;
+        _metrics = metrics;
     }
 
     public string ModelId => _options.CurrentValue.Model;
@@ -31,23 +36,46 @@ public sealed class OpenAiCompatAiModel : IAiModel
     {
         foreach (var endpoint in Endpoints())
         {
+            var server = ServerAddress(endpoint);
             if (IsOpen(endpoint))
+            {
+                _metrics.AiEndpointSkipped(server);
                 continue;
+            }
+            var startedAt = Stopwatch.GetTimestamp();
             try
             {
                 var result = await SendChatAsync(endpoint, request, cancellationToken);
+                _metrics.AiOperation(endpoint.Model, server, false, Stopwatch.GetElapsedTime(startedAt).TotalSeconds, null);
                 RecordSuccess(endpoint);
                 return result;
             }
-            catch (HttpRequestException)
+            catch (HttpRequestException ex)
             {
+                _metrics.AiOperation(endpoint.Model, server, false, Stopwatch.GetElapsedTime(startedAt).TotalSeconds,
+                    ex.StatusCode is { } status ? ((int)status).ToString() : nameof(HttpRequestException));
                 RecordFailure(endpoint);
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                _metrics.AiOperation(endpoint.Model, server, false, Stopwatch.GetElapsedTime(startedAt).TotalSeconds, "timeout");
                 RecordFailure(endpoint);
             }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // 200 但返回错误 JSON / choices 为空等也视为该端点失败，计入熔断并尝试备用端点
+                _metrics.AiOperation(endpoint.Model, server, false, Stopwatch.GetElapsedTime(startedAt).TotalSeconds,
+                    ex.GetType().Name);
+                RecordFailure(endpoint);
+            }
+            catch (Exception ex)
+            {
+                _metrics.AiOperation(endpoint.Model, server, false, Stopwatch.GetElapsedTime(startedAt).TotalSeconds,
+                    ex is OperationCanceledException ? "cancelled" : ex.GetType().Name);
+                throw;
+            }
         }
+        _metrics.AiEndpointsExhausted();
         throw new HttpRequestException("All configured AI model endpoints are unavailable.");
     }
 
@@ -99,8 +127,17 @@ public sealed class OpenAiCompatAiModel : IAiModel
         var finishReason = choices[0].TryGetProperty("finish_reason", out var finishElement)
             ? finishElement.GetString()
             : null;
+        if (document.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+        {
+            _metrics.AiTokens(endpoint.Model, ServerAddress(endpoint),
+                usage.TryGetProperty("prompt_tokens", out var input) && input.TryGetInt64(out var inputTokens) ? inputTokens : 0,
+                usage.TryGetProperty("completion_tokens", out var output) && output.TryGetInt64(out var outputTokens) ? outputTokens : 0);
+        }
         return new AiChatResponse(content ?? string.Empty, toolCalls, finishReason);
     }
+
+    private static string ServerAddress(AiModelEndpoint endpoint) =>
+        Uri.TryCreate(endpoint.BaseUrl, UriKind.Absolute, out var uri) ? uri.Host : "unknown";
 
     private IEnumerable<AiModelEndpoint> Endpoints()
     {
@@ -119,6 +156,7 @@ public sealed class OpenAiCompatAiModel : IAiModel
 
     private void RecordFailure(AiModelEndpoint endpoint)
     {
+        var wasOpen = IsOpen(endpoint);
         _circuits.AddOrUpdate(endpoint.BaseUrl,
             _ => new CircuitState(1, DateTimeOffset.MinValue),
             (_, state) =>
@@ -129,6 +167,8 @@ public sealed class OpenAiCompatAiModel : IAiModel
                     ? new CircuitState(failures, DateTimeOffset.UtcNow.AddSeconds(options.CircuitBreakerCooldownSeconds))
                     : new CircuitState(failures, state.OpenUntil);
             });
+        if (!wasOpen && IsOpen(endpoint))
+            _metrics.AiCircuitOpened(ServerAddress(endpoint));
     }
 
     private CancellationTokenSource CreateTimeoutTokenSource(CancellationToken cancellationToken)
@@ -147,8 +187,12 @@ public sealed class OpenAiCompatAiModel : IAiModel
     {
         foreach (var endpoint in Endpoints())
         {
+            var server = ServerAddress(endpoint);
             if (IsOpen(endpoint))
+            {
+                _metrics.AiEndpointSkipped(server);
                 continue;
+            }
 
             IAsyncEnumerable<AiChatChunk> stream;
             try
@@ -166,12 +210,25 @@ public sealed class OpenAiCompatAiModel : IAiModel
                 continue;
             }
 
-            await foreach (var chunk in stream.WithCancellation(cancellationToken))
-                yield return chunk;
+            // 迭代器内 yield 不能放进带 catch 的 try，这里只用 finally 记录耗时与是否完整结束
+            var startedAt = Stopwatch.GetTimestamp();
+            var completed = false;
+            try
+            {
+                await foreach (var chunk in stream.WithCancellation(cancellationToken))
+                    yield return chunk;
+                completed = true;
+            }
+            finally
+            {
+                _metrics.AiOperation(endpoint.Model, server, true, Stopwatch.GetElapsedTime(startedAt).TotalSeconds,
+                    completed ? null : "stream_aborted");
+            }
             RecordSuccess(endpoint);
             yield break;
         }
 
+        _metrics.AiEndpointsExhausted();
         throw new HttpRequestException("All configured AI model endpoints are unavailable.");
     }
 

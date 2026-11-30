@@ -273,6 +273,9 @@ public sealed class OpenAiCompatAiModel : IAiModel
 熔断：连续 3 次失败 → 冷却 60s
 ```
 
+> 实现说明：熔断状态按端点 BaseUrl 进程级共享（`OpenAiCompatAiModel` 是按请求创建的 typed HttpClient，早期实例级状态导致熔断从不生效，已修复）。
+> 调用耗时、错误类型、熔断打开 / 跳过 / 全部不可用均有指标与告警，见 [`OBSERVABILITY_DESIGN.md`](OBSERVABILITY_DESIGN.md) 4.3 与 11 节（流式调用失败暂不计入熔断）。
+
 ---
 
 ## 4. 一期：AI 智能行情分析师
@@ -371,6 +374,18 @@ LLM 解析意图 + 生成工具调用计划
 | `place_order` | 下单（限价/市价） | 🟠 需校验，大额需审批 |
 | `cancel_order` | 撤单 | 🟢 低风险 |
 | `cancel_all_orders` | 批量撤单 | 🟡 需确认 |
+
+`place_order` 参数：`symbol`、`side`（buy/sell）、`type`（market/limit）、限价单 `price`，数量二选一：
+
+| 参数 | 含义 | 示例 |
+|------|------|------|
+| `quantity` | 基础币数量 | "市价买入 0.0002 个 BTC" → `quantity=0.0002` |
+| `quoteAmount` | 计价币金额（USDT） | "用 10 USDT 买 BTC" / "买 20u 的 ETH" → `quoteAmount=10` / `20` |
+
+- 平台在**规划阶段**把 `quoteAmount` 换算为数量：市价单用交易对当前价、限价单用限价，按交易对 `QuantityPrecision` 向下取整，冻结金额不超过给定金额；不足 `MinQuantity` 时拒绝。审批记录中保存的是换算后的数量。
+- 规划阶段先校验余额（买单看计价币、卖单看基础币），付不起的订单直接拒绝，不再生成注定失败的审批；审批通过执行时会再校验一次。
+- 工具结果返回 `quantity`、`notional`，模型据此向用户说明，避免"10 USDT"与实际 10 BTC 不一致的描述。
+- 背景：早期只有 `quantity`，模型把"用 10u 买 BTC"填成 `quantity=10`（10 BTC，约 59.6 万 USDT），先进入审批，批准后才因余额不足失败。
 
 ### 5.4 风控策略（Guardrail）
 

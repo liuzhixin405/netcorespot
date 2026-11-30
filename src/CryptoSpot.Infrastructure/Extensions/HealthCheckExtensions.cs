@@ -1,5 +1,6 @@
 using CryptoSpot.Infrastructure.HealthChecks;
 using CryptoSpot.Infrastructure.MarketData;
+using CryptoSpot.Infrastructure.Observability;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Http;
@@ -37,6 +38,10 @@ namespace CryptoSpot.Infrastructure.Extensions
                     tags: new[] { "market", "ready" });
 
             // Redis and MatchEngine health checks removed (Redis dependency removed)
+
+            // 周期性把健康状态写成指标（默认 Delay 5s / Period 30s，这里缩短为 15s）
+            services.Configure<HealthCheckPublisherOptions>(options => options.Period = TimeSpan.FromSeconds(15));
+            services.AddSingleton<IHealthCheckPublisher, HealthMetricsPublisher>();
 
             return services;
         }

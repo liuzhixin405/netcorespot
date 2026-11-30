@@ -22,6 +22,7 @@ using CryptoSpot.Infrastructure.Services.MarketMaking;
 using CryptoSpot.Infrastructure.Analytics;
 using CryptoSpot.Infrastructure.Risk;
 using CryptoSpot.Infrastructure.MarketData;
+using CryptoSpot.Infrastructure.Observability;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -159,6 +160,7 @@ namespace CryptoSpot.Infrastructure
         public static IServiceCollection AddBackgroundServices(this IServiceCollection services)
         {
             services.AddSingleton<MarketDataMetrics>();
+            services.AddSingleton<CryptoSpotMetrics>();
 
             // 价格更新服务
             services.AddSingleton<PriceUpdateBatchService>();

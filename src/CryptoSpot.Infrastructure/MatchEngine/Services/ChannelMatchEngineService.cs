@@ -1,11 +1,15 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Threading.Channels;
 using CryptoSpot.Application.Abstractions.Services.RealTime;
 using CryptoSpot.Application.Abstractions.Services.Trading;
+using CryptoSpot.Application.Abstractions.Services.Users;
 using CryptoSpot.Application.DTOs.Trading;
 using CryptoSpot.Domain.Entities;
 using CryptoSpot.Infrastructure.BackgroundServices;
 using CryptoSpot.Infrastructure.MatchEngine.Core;
+using CryptoSpot.Infrastructure.Observability;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -24,6 +28,10 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
     private readonly IMatchingAlgorithm _matchingAlgorithm;
     private readonly ITradingPairParser _pairParser;
     private readonly IMatchEngineEventQueue _eventQueue;
+    private readonly CryptoSpotMetrics _metrics;
+    private readonly IMarketMakerRegistry _makerRegistry;
+    // 下过单的交易对，指标 Gauge 只观测这些
+    private readonly ConcurrentDictionary<string, byte> _observedSymbols = new();
 
     // 每个交易对一个订单簿和 Channel
     private readonly ConcurrentDictionary<string, IOrderBook> _orderBooks = new();
@@ -50,7 +58,9 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         IMatchingAlgorithm matchingAlgorithm,
         ITradingPairParser pairParser,
         InMemoryAssetStore assetStore,
-        IMatchEngineEventQueue eventQueue)
+        IMatchEngineEventQueue eventQueue,
+        CryptoSpotMetrics metrics,
+        IMarketMakerRegistry makerRegistry)
     {
         _logger = logger;
         _scopeFactory = scopeFactory;
@@ -58,10 +68,64 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         _matchingAlgorithm = matchingAlgorithm;
         _pairParser = pairParser;
         _eventQueue = eventQueue;
+        _metrics = metrics;
+        _makerRegistry = makerRegistry;
 
         // 每 5 分钟清理过期交易缓存，不再在热路径上扫描
         _tradeCleanupTimer = new Timer(_ => TryCleanupOldTrades(), null,
             TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+
+        RegisterObservableGauges(metrics.TradingMeter);
+    }
+
+    /// <summary>
+    /// 队列积压与订单簿状态由导出周期回调读取（订单簿读取在其自身锁内完成）。
+    /// 只观测真正下过单的交易对：查询任意 symbol 都会创建空订单簿，不能让它们变成永久指标序列。
+    /// </summary>
+    private void RegisterObservableGauges(Meter meter)
+    {
+        meter.CreateObservableGauge("cryptospot.matchengine.queue.depth", () =>
+            _observedSymbols.Keys
+                .Where(symbol => _orderChannels.ContainsKey(symbol))
+                .Select(symbol => new Measurement<int>(_orderChannels[symbol].Reader.Count,
+                    new KeyValuePair<string, object?>("symbol", symbol))),
+            "{request}", "撮合队列中待处理的请求数");
+        meter.CreateObservableGauge("cryptospot.matchengine.trade_cache.size", () => _trades.Count,
+            "{trade}", "内存中缓存的成交记录数");
+        meter.CreateObservableGauge("cryptospot.orderbook.levels",
+            () => ObserveBooks((levels, _) => levels.Count), "{level}", "订单簿价位数（单边，最多统计 1000 档）");
+        meter.CreateObservableGauge("cryptospot.orderbook.depth.quantity",
+            () => ObserveBooks((levels, _) => (double)levels.Sum(level => level.quantity)),
+            "{base_asset}", "订单簿挂单总量（单边，最多统计 1000 档）");
+        meter.CreateObservableGauge("cryptospot.orderbook.best_price",
+            () => ObserveBooks((levels, _) => (double)levels[0].price, skipEmpty: true),
+            "{quote_asset}", "最优买价 / 最优卖价");
+    }
+
+    private IEnumerable<Measurement<T>> ObserveBooks<T>(
+        Func<IReadOnlyList<(decimal price, decimal quantity)>, OrderSide, T> selector,
+        bool skipEmpty = false) where T : struct
+    {
+        foreach (var symbol in _observedSymbols.Keys)
+        {
+            if (!_orderBooks.TryGetValue(symbol, out var book))
+                continue;
+            // 两侧在同一把锁内读取（锁可重入），否则做市商在两次读取之间改价会被误读成盘口交叉
+            IReadOnlyList<(decimal price, decimal quantity)> bids, asks;
+            lock (book.SyncRoot)
+            {
+                bids = book.GetDepth(OrderSide.Buy, 1000);
+                asks = book.GetDepth(OrderSide.Sell, 1000);
+            }
+            foreach (var (side, levels) in new[] { (OrderSide.Buy, bids), (OrderSide.Sell, asks) })
+            {
+                if (skipEmpty && levels.Count == 0)
+                    continue;
+                yield return new Measurement<T>(selector(levels, side),
+                    new KeyValuePair<string, object?>("symbol", symbol),
+                    new KeyValuePair<string, object?>("side", CryptoSpotMetrics.SideTag(side)));
+            }
+        }
     }
 
     /// <summary>
@@ -133,6 +197,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
 
         var request = new OrderRequest { Type = OrderRequestType.Place, Order = order, Symbol = normalizedSymbol };
         await channel.Writer.WriteAsync(request, _cts.Token);
+        RecordSubmitted(order, normalizedSymbol);
 
         return order;
     }
@@ -164,8 +229,15 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
 
         var request = new OrderRequest { Type = OrderRequestType.Place, Order = order, Symbol = normalizedSymbol };
         await channel.Writer.WriteAsync(request, _cts.Token);
+        RecordSubmitted(order, normalizedSymbol);
 
         _logger.LogDebug("Order {OrderId} enqueued for {Symbol}", order.OrderId, normalizedSymbol);
+    }
+
+    private void RecordSubmitted(Order order, string symbol)
+    {
+        _observedSymbols.TryAdd(symbol, 0);
+        _metrics.OrderSubmitted(symbol, order, order.UserId is { } userId && _makerRegistry.IsMaker(userId));
     }
 
     public async Task<bool> CancelOrderAsync(long orderId, string symbol)
@@ -215,12 +287,20 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         var orderBook = GetOrCreateOrderBook(normalizedSymbol);
         var sanitizedDepth = Math.Max(1, depth);
 
+        // 两侧在同一把锁内读取，避免快照出现撮合中间态造成的"盘口交叉"
+        IReadOnlyList<(decimal price, decimal quantity)> bids, asks;
+        lock (orderBook.SyncRoot)
+        {
+            bids = orderBook.GetDepth(OrderSide.Buy, sanitizedDepth);
+            asks = orderBook.GetDepth(OrderSide.Sell, sanitizedDepth);
+        }
+
         var depthData = new OrderBookDepthDto
         {
             Symbol = normalizedSymbol,
             Timestamp = DateTime.UtcNow,
-            Bids = BuildOrderBookLevels(orderBook.GetDepth(OrderSide.Buy, sanitizedDepth)),
-            Asks = BuildOrderBookLevels(orderBook.GetDepth(OrderSide.Sell, sanitizedDepth))
+            Bids = BuildOrderBookLevels(bids),
+            Asks = BuildOrderBookLevels(asks)
         };
 
         return Task.FromResult<OrderBookDepthDto?>(depthData);
@@ -240,6 +320,8 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         {
             await foreach (var request in channel.Reader.ReadAllAsync(ct))
             {
+                var requestTag = request.Type == OrderRequestType.Cancel ? "cancel" : "place";
+                _metrics.QueueWait(symbol, requestTag, Stopwatch.GetElapsedTime(request.EnqueuedAt).TotalSeconds);
                 try
                 {
                     if (request.Type == OrderRequestType.Cancel)
@@ -254,10 +336,11 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
                         continue;
                     }
 
-                    await ProcessSingleOrderAsync(request.Order, orderBook, symbol, ct);
+                    await ProcessSingleOrderAsync(request.Order, orderBook, symbol, request.ParentContext, ct);
                 }
                 catch (Exception ex)
                 {
+                    _metrics.ProcessingError(symbol, requestTag);
                     request.Completion?.TrySetException(ex);
                     _logger.LogError(ex, "Error processing order request for {Symbol}", symbol);
                 }
@@ -278,12 +361,56 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
     }
 
     /// <summary>
-    /// 处理单个订单并执行撮合
+    /// 处理单个订单并执行撮合（埋点外壳：span + 耗时 + 结果）
     /// </summary>
     private async Task ProcessSingleOrderAsync(
         Order taker,
         IOrderBook orderBook,
         string symbol,
+        ActivityContext parentContext,
+        CancellationToken ct)
+    {
+        using var activity = CryptoSpotActivitySources.MatchEngine.StartActivity(
+            "matchengine.process", ActivityKind.Internal, parentContext);
+        activity?.SetTag("cryptospot.symbol", symbol);
+        activity?.SetTag("cryptospot.order.id", taker.OrderId);
+        activity?.SetTag("cryptospot.order.side", CryptoSpotMetrics.SideTag(taker.Side));
+        activity?.SetTag("cryptospot.order.type", CryptoSpotMetrics.TypeTag(taker.Type));
+
+        var startedAt = Stopwatch.GetTimestamp();
+        var outcome = "failed";
+        try
+        {
+            await ProcessSingleOrderCoreAsync(taker, orderBook, symbol, activity, ct);
+            outcome = taker.Status switch
+            {
+                OrderStatus.Filled => "filled",
+                OrderStatus.PartiallyFilled => "partially_filled",
+                OrderStatus.Cancelled => "cancelled",
+                _ => "resting"
+            };
+        }
+        catch (Exception ex)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.AddException(ex);
+            throw;
+        }
+        finally
+        {
+            activity?.SetTag("cryptospot.order.outcome", outcome);
+            _metrics.OrderProcessed(symbol, taker, outcome, Stopwatch.GetElapsedTime(startedAt).TotalSeconds);
+        }
+    }
+
+    /// <summary>
+    /// 处理单个订单并执行撮合
+    /// </summary>
+    private async Task ProcessSingleOrderCoreAsync(
+        Order taker,
+        IOrderBook orderBook,
+        string symbol,
+        Activity? activity,
         CancellationToken ct)
     {
         var trades = new List<Trade>();
@@ -321,6 +448,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
             var settlementSuccess = await SettleTradeAsync(matchSlice, symbol);
             if (!settlementSuccess)
             {
+                _metrics.SettlementFailed(symbol);
                 _logger.LogWarning(
                     "结算失败，终止撮合: Symbol={Symbol}, Maker={MakerId}, Taker={TakerId}",
                     symbol, matchSlice.Maker.Id, matchSlice.Taker.Id);
@@ -338,6 +466,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
 
             var trade = CreateTradeRecord(matchSlice, taker, symbol);
             trades.Add(trade);
+            _metrics.TradeExecuted(symbol, taker.Side, trade.Quantity, trade.Price);
             var memId = Interlocked.Increment(ref _nextTradeId);
             _trades[memId] = trade;
 
@@ -365,6 +494,8 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         _logger.LogDebug(
             "Order {OrderId} matching complete: Matches={Matches}, TakerFill={Filled}/{Qty}, Status={Status}",
             taker.OrderId, matchCount, taker.FilledQuantity, taker.Quantity, taker.Status);
+        activity?.SetTag("cryptospot.match.count", matchCount);
+        activity?.SetTag("cryptospot.trade.count", trades.Count);
 
         if (trades.Count == 0)
         {
@@ -439,9 +570,11 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
             _logger.LogWarning(
                 "Market order {OrderId} could not be fully filled; remaining {Remaining} cancelled",
                 order.OrderId, remainingQuantity);
+            _metrics.OrderCancelled(symbol, "market_unfilled");
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("market_unfilled_cancel");
             _logger.LogError(ex, "Failed to cancel unfilled market order {OrderId}", order.OrderId);
         }
     }
@@ -636,6 +769,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("asset_settlement");
             _logger.LogError(ex,
                 "DB asset settlement failed: Buyer={BuyerId}, Seller={SellerId}, Pair={Base}/{Quote}, Qty={Quantity}, Amount={Amount}",
                 buyerId, sellerId, baseCurrency, quoteCurrency, quantity, tradeAmount);
@@ -697,10 +831,17 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
     {
         _logger.LogDebug("Trade executed: Symbol={Symbol}, TradeId={TradeId}", symbol, trade.Id);
 
-        // 推送 ticker 数据
+        // 推送 ticker 数据；两侧在同一把锁内读取，避免撮合中间态让 bestBid/bestAsk 出现交叉
         var orderBook = _orderBooks.GetValueOrDefault(symbol);
-        var bids = orderBook?.GetDepth(OrderSide.Buy, 1);
-        var asks = orderBook?.GetDepth(OrderSide.Sell, 1);
+        IReadOnlyList<(decimal price, decimal quantity)>? bids = null, asks = null;
+        if (orderBook is not null)
+        {
+            lock (orderBook.SyncRoot)
+            {
+                bids = orderBook.GetDepth(OrderSide.Buy, 1);
+                asks = orderBook.GetDepth(OrderSide.Sell, 1);
+            }
+        }
         var bestBid = bids is { Count: > 0 } ? bids[0].price : (decimal?)null;
         var bestAsk = asks is { Count: > 0 } ? asks[0].price : (decimal?)null;
         var midPrice = bestBid.HasValue && bestAsk.HasValue
@@ -821,6 +962,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("maker_status_batch");
             _logger.LogError(ex, "Failed to batch persist {Count} maker statuses", makers.Count);
         }
     }
@@ -839,6 +981,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("order_active_status");
             _logger.LogWarning(ex, "Failed to persist Active status for order {OrderId}", order.OrderId);
         }
     }
@@ -859,6 +1002,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("order_status");
             _logger.LogError(ex, "Failed to persist order status for {OrderId}", order.OrderId);
         }
     }
@@ -908,6 +1052,7 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            _metrics.PersistFailed("order_and_trades");
             _logger.LogError(ex, "Failed to persist to database: Order={OrderId}, Symbol={Symbol}",
                 order.Id, symbol);
         }
@@ -1042,5 +1187,11 @@ public class ChannelMatchEngineService : IMatchEngineService, IAsyncDisposable
         public long OrderId { get; set; }
         public string Symbol { get; set; } = null!;
         public TaskCompletionSource<bool>? Completion { get; set; }
+
+        /// <summary>入队时刻，用于计算排队等待时间。</summary>
+        public long EnqueuedAt { get; } = Stopwatch.GetTimestamp();
+
+        /// <summary>入队时的调用方链路（如 HTTP 下单请求），撮合 span 挂在其下。</summary>
+        public ActivityContext ParentContext { get; } = Activity.Current?.Context ?? default;
     }
 }

@@ -51,6 +51,10 @@ export const useSignalROrderBook = (
   const [lastUpdate, setLastUpdate] = useState(0);
   
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  // 每次发起订阅递增；effect 清理或新订阅开始后，旧订阅即作废（异步完成后自行取消、丢弃其数据）。
+  // 否则 StrictMode 二次挂载或切换交易对时，尚未完成的订阅拿不到 unsubscribe，会把旧交易对数据写进当前盘口。
+  const subscriptionGenerationRef = useRef(0);
+  const startSubscriptionRef = useRef<() => void>(() => {});
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const receivedSnapshotRef = useRef(false);
@@ -172,8 +176,11 @@ export const useSignalROrderBook = (
     // 只有在有变化时才更新状态
     if (!hasChanges) return;
 
+    // 记录本次更新所属的订阅代号；切换交易对/卸载后，迟到的 rAF 不再提交旧盘口
+    const generation = subscriptionGenerationRef.current;
     // 使用requestAnimationFrame优化渲染性能
     requestAnimationFrame(() => {
+      if (generation !== subscriptionGenerationRef.current) return;
       // 直接更新状态，因为我们已经知道有变化
       commitOrderBookData({
         symbol: data.symbol,
@@ -305,7 +312,7 @@ export const useSignalROrderBook = (
 
 
     reconnectTimeoutRef.current = setTimeout(() => {
-      startOrderBookSubscription();
+      startSubscriptionRef.current();
     }, delay);
   }, []);
 
@@ -321,6 +328,8 @@ export const useSignalROrderBook = (
   // 启动SignalR订单簿订阅
   const startOrderBookSubscription = useCallback(async () => {
     if (!symbol) return;
+    const generation = ++subscriptionGenerationRef.current;
+    const isStale = () => generation !== subscriptionGenerationRef.current;
     
     setLoading(true);
     setError(null);
@@ -365,19 +374,24 @@ export const useSignalROrderBook = (
       
       // 短暂延迟确保连接稳定
       await new Promise(resolve => setTimeout(resolve, 500));
+      if (isStale()) return;
       
       // 订阅订单簿数据
       const unsubscribe = await signalRClient.subscribeOrderBook(
         symbol,
-        handleOrderBookData,
-        handleError
+        (data: any) => { if (!isStale()) handleOrderBookData(data); },
+        (err: any) => { if (!isStale()) handleError(err); }
       );
+      if (isStale()) {
+        unsubscribe();
+        return;
+      }
       
       unsubscribeRef.current = unsubscribe;
 
       // 订阅后500ms若未收到数据仍结束loading, 以避免UI长时间加载
       setTimeout(() => {
-        if (!receivedSnapshotRef.current) {
+        if (!isStale() && !receivedSnapshotRef.current) {
           setLoading(false);
           setIsConnected(signalRClient.isConnected());
         }
@@ -387,6 +401,7 @@ export const useSignalROrderBook = (
       resetReconnectAttempts();
       
     } catch (err: any) {
+      if (isStale()) return;
       console.error('OrderBook subscription failed:', err);
       setError(`订单簿连接失败: ${err.message}`);
       setIsConnected(false);
@@ -396,6 +411,11 @@ export const useSignalROrderBook = (
       scheduleReconnect();
     }
   }, [symbol, handleOrderBookData, handleError, resetReconnectAttempts, scheduleReconnect]);
+
+  // 在 effect 里同步最新订阅函数：渲染期间写 ref 在并发渲染下可能指向未提交的 symbol
+  useEffect(() => {
+    startSubscriptionRef.current = startOrderBookSubscription;
+  }, [startOrderBookSubscription]);
 
   // 手动重连
   const reconnect = useCallback(() => {
@@ -407,6 +427,9 @@ export const useSignalROrderBook = (
     startOrderBookSubscription();
     
     return () => {
+      // 作废进行中的订阅（它完成后会自行取消）
+      subscriptionGenerationRef.current++;
+
       // 清理订阅
       if (unsubscribeRef.current) {
         unsubscribeRef.current();

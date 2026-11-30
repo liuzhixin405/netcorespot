@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Text.Json;
 using CryptoSpot.Application.Abstractions.Services.Risk;
 using CryptoSpot.Application.DTOs.Risk;
 using CryptoSpot.Domain.Entities;
 using CryptoSpot.Infrastructure.Hubs;
+using CryptoSpot.Infrastructure.Observability;
 using CryptoSpot.Infrastructure.Risk;
 using CryptoSpot.Persistence.Data;
 using Microsoft.AspNetCore.SignalR;
@@ -20,17 +22,20 @@ public sealed class RiskMonitorService : BackgroundService
     private readonly IHubContext<TradingHub> _hubContext;
     private readonly ILogger<RiskMonitorService> _logger;
     private readonly RiskMonitorOptions _options;
+    private readonly CryptoSpotMetrics _metrics;
 
     public RiskMonitorService(
         IServiceScopeFactory scopeFactory,
         IHubContext<TradingHub> hubContext,
         ILogger<RiskMonitorService> logger,
-        IOptions<RiskMonitorOptions> options)
+        IOptions<RiskMonitorOptions> options,
+        CryptoSpotMetrics metrics)
     {
         _scopeFactory = scopeFactory;
         _hubContext = hubContext;
         _logger = logger;
         _options = options.Value;
+        _metrics = metrics;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -39,9 +44,13 @@ public sealed class RiskMonitorService : BackgroundService
         using var timer = new PeriodicTimer(interval);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
+            // 一轮扫描一个根 span，内部的 SQL 查询挂在其下
+            using var activity = CryptoSpotActivitySources.Risk.StartActivity("risk.scan");
+            var startedAt = Stopwatch.GetTimestamp();
             try
             {
                 await ScanAsync(stoppingToken);
+                _metrics.RiskScanCompleted(Stopwatch.GetElapsedTime(startedAt).TotalSeconds, success: true);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -49,6 +58,8 @@ public sealed class RiskMonitorService : BackgroundService
             }
             catch (Exception exception)
             {
+                _metrics.RiskScanCompleted(Stopwatch.GetElapsedTime(startedAt).TotalSeconds, success: false);
+                activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
                 _logger.LogError(exception, "Risk monitor scan failed.");
             }
         }
@@ -87,9 +98,13 @@ public sealed class RiskMonitorService : BackgroundService
 
         foreach (var input in detected)
         {
+            _metrics.RiskEventDetected(input.EventType, input.Severity);
             var eventDto = await riskEvents.RecordIfNewAsync(input, deduplicationWindow, cancellationToken);
             if (eventDto is not null)
+            {
+                _metrics.RiskEventRecorded(input.EventType, input.Severity);
                 await PublishAsync(eventDto, cancellationToken);
+            }
         }
     }
 

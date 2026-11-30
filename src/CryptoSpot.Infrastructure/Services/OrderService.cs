@@ -6,6 +6,7 @@ using CryptoSpot.Application.DTOs.Trading;
 using CryptoSpot.Application.DTOs.Users;
 using CryptoSpot.Application.Mapping;
 using CryptoSpot.Domain.Entities;
+using CryptoSpot.Infrastructure.Observability;
 using Microsoft.Extensions.Logging;
 
 namespace CryptoSpot.Infrastructure.Services
@@ -19,6 +20,7 @@ namespace CryptoSpot.Infrastructure.Services
         private readonly IDtoMappingService _mappingService;
         private readonly IAssetService _assetService;
         private readonly IMatchEngineService _matchEngine;
+        private readonly CryptoSpotMetrics _metrics;
 
         public OrderService(
             IOrderRepository orderRepository,
@@ -27,7 +29,8 @@ namespace CryptoSpot.Infrastructure.Services
             ILogger<OrderService> logger,
             IDtoMappingService mappingService,
             IAssetService assetService,
-            IMatchEngineService matchEngine)
+            IMatchEngineService matchEngine,
+            CryptoSpotMetrics metrics)
         {
             _orderRepository = orderRepository;
             _tradingPairRepository = tradingPairRepository;
@@ -36,15 +39,19 @@ namespace CryptoSpot.Infrastructure.Services
             _mappingService = mappingService;
             _assetService = assetService;
             _matchEngine = matchEngine;
+            _metrics = metrics;
         }
 
-        public Task<ApiResponseDto<OrderDto?>> CreateOrderDtoAsync(long userId, string symbol, OrderSide side, OrderType type, decimal quantity, decimal? price = null)
+        public async Task<ApiResponseDto<OrderDto?>> CreateOrderDtoAsync(long userId, string symbol, OrderSide side, OrderType type, decimal quantity, decimal? price = null)
         {
-            return ServiceHelper.ExecuteAsync<OrderDto?>(async () =>
+            var rejectReason = (string?)null;
+            var resolvedSymbol = (string?)null;
+            var result = await ServiceHelper.ExecuteAsync<OrderDto?>(async () =>
             {
                 var normalizedSymbol = symbol.Trim().ToUpperInvariant();
                 var tradingPair = await _tradingPairRepository.GetBySymbolAsync(normalizedSymbol)
                     ?? throw new ArgumentException($"Trading pair {normalizedSymbol} does not exist");
+                resolvedSymbol = tradingPair.Symbol;
 
                 if (!tradingPair.IsActive)
                     throw new InvalidOperationException($"Trading pair {normalizedSymbol} is not active");
@@ -78,6 +85,7 @@ namespace CryptoSpot.Infrastructure.Services
 
                 if (!freezeResult.Success)
                 {
+                    rejectReason = "insufficient_balance";
                     var currentAsset = await _assetService.GetUserAssetAsync(userId, freezeSymbol);
                     var available = currentAsset.Success && currentAsset.Data is not null
                         ? currentAsset.Data.Available
@@ -124,6 +132,7 @@ namespace CryptoSpot.Infrastructure.Services
                     }
                     catch (Exception ex)
                     {
+                        _metrics.ProcessingError(normalizedSymbol, "enqueue");
                         _logger.LogError(ex,
                             "Failed to submit order {OrderId} to match engine", createdOrder.OrderId);
                         // 不抛异常——订单已入库，撮合失败不影响下单成功
@@ -142,6 +151,19 @@ namespace CryptoSpot.Infrastructure.Services
                     throw;
                 }
             }, _logger, "Order creation failed");
+
+            if (!result.Success)
+            {
+                _metrics.OrderRejected(
+                    resolvedSymbol ?? "unknown",
+                    rejectReason ?? result.ErrorCode switch
+                    {
+                        "INVALID_ARGUMENT" => "invalid_argument",
+                        "OPERATION_FAILED" => "operation_failed",
+                        _ => "error"
+                    });
+            }
+            return result;
         }
 
         public Task<ApiResponseDto<bool>> CancelOrderDtoAsync(long orderId, long? userId)
@@ -171,6 +193,7 @@ namespace CryptoSpot.Infrastructure.Services
 
                 await ReleaseRemainingFrozenAssetAsync(latestOrder);
                 await UpdateOrderStatusInternalAsync(latestOrder, OrderStatus.Cancelled);
+                _metrics.OrderCancelled(tradingPair.Symbol, "user");
                 return true;
             }, _logger, "Order cancellation failed");
         }

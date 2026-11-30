@@ -37,6 +37,7 @@ CryptoSpot 是一个基于 .NET 9 后端 + React 18 前端的加密货币现货�
 - 可拖拽调整的交易面板布局
 - 自动做市商机器人
 - 健康检查 & 启动探针
+- 全链路可观测性：OpenTelemetry 自动插桩外部注入 + 业务指标 / 链路埋点，Grafana 看板与告警（见 `docs/OBSERVABILITY_DESIGN.md`）
 
 ---
 
@@ -171,6 +172,7 @@ src/
 │   ├── ExternalServices/        # BinanceMarketDataProvider, OkxMarketDataStreamProvider
 │   ├── Identity/                # JwtTokenService, PasswordHasher, CurrentUserService, JwtSettings
 │   ├── HealthChecks/            # 健康检查
+│   ├── Observability/           # CryptoSpotMetrics（业务 Meter / ActivitySource）、HealthMetricsPublisher
 │   └── ServiceCollectionExtensions.cs
 │
 └── CryptoSpot.Persistence/      # 持久化层
@@ -722,6 +724,8 @@ PORT=3000
 | `/health/ready` | K8s Readiness Probe（仅 DB 检查） |
 | `/health/live` | K8s Liveness Probe（总是健康） |
 
+健康检查结果同时由 `HealthMetricsPublisher` 每 15 秒写成指标 `cryptospot.health.status`（2=Healthy / 1=Degraded / 0=Unhealthy），用于 Grafana 看板与告警。
+
 ### 9.4 数据库初始化
 
 启动时自动执行 `context.Database.Migrate()` 运行 EF 迁移。然后 `DataInitializationService` 检查是否需要种子数据：
@@ -733,8 +737,8 @@ PORT=3000
 ### 9.5 启动顺序
 
 1. MySQL 必须可用
-2. `dotnet run` 启动后端 → 健康检查等待 DB 就绪
-3. `npm start` 启动前端 (port 3000)
+2. `dotnet run` 启动后端 → 健康检查等待 DB 就绪（需要监控时改用 `scripts/observability/run-api-otel.sh`，见 `docs/OBSERVABILITY_DESIGN.md` 第 9 节）
+3. `npm start` 启动前端 (port 3000；Grafana 占用 3000 时用 `PORT=3001`)
 4. 浏览器打开 `http://localhost:3000/trading`
 
 ---
@@ -748,4 +752,4 @@ PORT=3000
 3. **K 线数据**：依赖 OKX WebSocket 实时累积，历史数据有限，前端有 Binance 兜底
 4. **订单状态推送**：用户特定事件（OrderUpdate/UserTradeUpdate）仅在撮合成交时推送，取消等操作暂无实时推送
 5. **前端严格模式**：TypeScript `strict: true` 但部分 `any` 类型仍存在
-6. **可观测性**：无 OpenTelemetry/分布式追踪，日志以 Console 为主
+6. ~~**可观测性**：无 OpenTelemetry/分布式追踪，日志以 Console 为主~~ —— 已实现：OpenTelemetry 自动插桩外部注入，指标 / 链路 / 日志进入 Prometheus / Tempo / Loki，见 `docs/OBSERVABILITY_DESIGN.md`

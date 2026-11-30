@@ -23,7 +23,8 @@ using System.Threading.RateLimiting;
 var builder = WebApplication.CreateBuilder(args);
 
 // ==================== 日志配置 ====================
-builder.Logging.ClearProviders();
+// 不调用 ClearProviders()：它会移除外部注入的 OpenTelemetry 日志提供程序（自动插桩在 LoggingBuilder 创建时注册）。
+// Windows 默认的 EventLog 提供程序在 appsettings.json 的 Logging:EventLog 中关闭。
 builder.Logging.AddConsole();
 builder.Logging.AddDebug();
 
